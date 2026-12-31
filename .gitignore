@@ -3,6 +3,12 @@
 /.pnp
 .pnp.*
 
+# python backend
+/backend/.venv
+/backend/data
+**/__pycache__
+*.py[cod]
+
 # next.js
 /.next/
 /out/

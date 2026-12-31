@@ -10,31 +10,42 @@ import {
   Volume2,
   AlertCircle,
   RefreshCw,
+  MessageSquarePlus,
+  UserCheck,
+  Send,
 } from "lucide-react";
 import {
   ContinuousPcmResampler,
   MicCapture,
   SimliAudioPacer,
   base64ToUint8,
-  uint8ToBase64,
 } from "@/lib/audio";
 
-type CallState = "connecting" | "listening" | "speaking" | "error";
+type CallState = "connecting" | "listening" | "thinking" | "speaking" | "error";
 
 interface VoiceAvatarModalProps {
   isOpen: boolean;
   onClose: () => void;
 }
 
-interface SamvaadServerMsg {
-  type?: string;
-  audio_base64?: string;
-  sample_rate?: number;
-  status?: string;
-  text?: string;
-  role?: "user" | "bot";
-  content?: string;
-  event_id?: string;
+interface CustomerMemory {
+  name?: string;
+  mobile?: string;
+  timing?: string;
+}
+
+const THREAD_STORAGE_KEY = "ssei_professor_thread_id";
+
+function getOrCreateThreadId(): string {
+  if (typeof window === "undefined") return "default";
+  const existing = window.localStorage.getItem(THREAD_STORAGE_KEY);
+  if (existing) return existing;
+  const created =
+    typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `thread_${Date.now()}`;
+  window.localStorage.setItem(THREAD_STORAGE_KEY, created);
+  return created;
 }
 
 export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalProps) {
@@ -43,19 +54,24 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
   const micRingRef = useRef<HTMLSpanElement | null>(null);
   const simliRef = useRef<SimliClient | null>(null);
   const micRef = useRef<MicCapture | null>(null);
-  const sarvamWsRef = useRef<WebSocket | null>(null);
   const pacerRef = useRef<SimliAudioPacer | null>(null);
 
+  const [threadId, setThreadId] = useState<string>("");
   const [callState, setCallState] = useState<CallState>("connecting");
   const [isMuted, setIsMuted] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sessionNonce, setSessionNonce] = useState(0);
+  const [customer, setCustomer] = useState<CustomerMemory>({});
+  const [whatsappBanner, setWhatsappBanner] = useState<string | null>(null);
   const [lastCaption, setLastCaption] = useState<string>(
-    "Connecting you to SSEI's AI Counselor..."
+    "Connecting to Prof. SSEI..."
   );
 
   useEffect(() => {
     if (!isOpen) return;
+
+    const activeThreadId = getOrCreateThreadId();
+    setThreadId(activeThreadId);
 
     let cancelled = false;
     const resampler = new ContinuousPcmResampler(16000);
@@ -67,34 +83,42 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
     async function initSession() {
       setCallState("connecting");
       setErrorMsg(null);
-      setLastCaption("Connecting you to SSEI's AI Counselor...");
+      setWhatsappBanner(null);
+      setLastCaption("Connecting to Prof. SSEI...");
 
       try {
-        // 1. Fetch Simli session token & Sarvam Samvaad signed WebSocket URL in parallel
-        const [simliRes, sarvamRes] = await Promise.all([
+        // 1. Load existing thread memory/transcript & Simli session token in parallel
+        const [simliRes, threadRes] = await Promise.all([
           fetch("/api/simli/token", { method: "POST" }),
-          fetch("/api/sarvam/session", { method: "POST" }),
+          fetch(`/api/professor/thread?thread_id=${encodeURIComponent(activeThreadId)}`),
         ]);
 
         const simliData = (await simliRes.json()) as {
           session_token?: string;
           error?: string;
         };
-        const sarvamData = (await sarvamRes.json()) as {
-          signedUrl?: string;
-          error?: string;
-        };
 
         if (!simliRes.ok || !simliData.session_token) {
           throw new Error(simliData.error || "Failed to initialize Simli session.");
         }
-        if (!sarvamRes.ok || !sarvamData.signedUrl) {
-          throw new Error(sarvamData.error || "Failed to initialize Sarvam agent session.");
+
+        if (threadRes.ok) {
+          const threadData = (await threadRes.json()) as {
+            customer?: CustomerMemory;
+            conversations?: Array<{ role: string; transcript: string }>;
+          };
+          if (threadData.customer) {
+            setCustomer(threadData.customer);
+          }
+          const lastMsg = threadData.conversations?.at(-1);
+          if (lastMsg?.transcript) {
+            setLastCaption(lastMsg.transcript);
+          }
         }
 
         if (cancelled || !videoRef.current || !audioRef.current) return;
 
-        // 2. Start Simli v3 LiveKit WebRTC avatar (default lowest-jitter transport)
+        // 2. Start Simli v3 LiveKit WebRTC avatar
         const simli = new SimliClient(
           simliData.session_token,
           videoRef.current,
@@ -121,11 +145,15 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
         });
 
         simli.on("speaking", () => {
-          if (!cancelled) setCallState("speaking");
+          if (!cancelled) {
+            micRef.current?.setPaused(true);
+            setCallState("speaking");
+          }
         });
 
         simli.on("silent", () => {
           if (!cancelled) {
+            micRef.current?.setPaused(false);
             setCallState((prev) => (prev === "speaking" ? "listening" : prev));
           }
         });
@@ -138,108 +166,9 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
           return;
         }
 
-        // Prime Simli with a single 6000-byte silence frame
         simli.sendAudioData(new Uint8Array(6000));
 
-        // 3. Connect directly to your Sarvam Samvaad agent WebSocket
-        const ws = new WebSocket(sarvamData.signedUrl);
-        sarvamWsRef.current = ws;
-
-        await new Promise<void>((resolve, reject) => {
-          const timeout = setTimeout(
-            () => reject(new Error("Timed out connecting to Sarvam agent.")),
-            10000
-          );
-
-          ws.addEventListener("open", () => {
-            clearTimeout(timeout);
-            ws.send(
-              JSON.stringify({
-                type: "client.action.interaction_start",
-                origin: "client",
-                timestamp: Date.now() / 1000,
-              })
-            );
-            resolve();
-          });
-
-          ws.addEventListener("error", () => {
-            clearTimeout(timeout);
-            reject(new Error("WebSocket error connecting to Sarvam agent."));
-          });
-        });
-
-        if (cancelled) {
-          ws.close();
-          return;
-        }
-
-        ws.addEventListener("message", (evt) => {
-          if (cancelled) return;
-          try {
-            const msg = JSON.parse(String(evt.data)) as SamvaadServerMsg;
-
-            if (msg.type === "server.system.ping") {
-              ws.send(
-                JSON.stringify({
-                  type: "client.system.pong",
-                  origin: "client",
-                  timestamp: Date.now() / 1000,
-                  event_id: msg.event_id,
-                })
-              );
-              return;
-            }
-
-            if (msg.type === "server.media.audio_chunk") {
-              if (msg.audio_base64) {
-                const rawBytes = base64ToUint8(msg.audio_base64);
-                const pcm16k = resampler.process(rawBytes, msg.sample_rate || 16000);
-                pacer.enqueue(pcm16k);
-              }
-              if (msg.status === "completed") {
-                pacer.flushTail();
-                resampler.reset();
-              }
-              return;
-            }
-
-            if (msg.type === "server.event.user_interrupt") {
-              pacer.clear();
-              resampler.reset();
-              simliRef.current?.ClearBuffer();
-              setCallState("listening");
-              return;
-            }
-
-            if (msg.type === "server.event.transcription" && msg.content) {
-              setLastCaption(
-                msg.role === "user" ? `You: ${msg.content}` : msg.content
-              );
-            } else if (msg.type === "server.media.text" && msg.text) {
-              setLastCaption(msg.text);
-            } else if (msg.type === "server.media.text_chunk" && msg.text) {
-              setLastCaption((prev) =>
-                prev.startsWith("Connecting") || prev.startsWith("Ready")
-                  ? msg.text!
-                  : prev + msg.text
-              );
-            } else if (msg.type === "server.action.interaction_end") {
-              ws.close();
-            }
-          } catch {
-            // Ignore malformed non-JSON frames
-          }
-        });
-
-        ws.addEventListener("close", () => {
-          if (!cancelled) {
-            pacer.flushTail();
-            setCallState((prev) => (prev === "error" ? "error" : "listening"));
-          }
-        });
-
-        // 4. Stream 16kHz PCM mic audio directly (50ms frames, no React re-renders)
+        // 3. Start 16kHz mic capture & turn-based LangGraph Professor pipeline
         const mic = new MicCapture();
         micRef.current = mic;
 
@@ -254,24 +183,77 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
             setErrorMsg(msg);
             setCallState("error");
           },
-          onChunk: (pcm16Bytes) => {
-            if (ws.readyState !== WebSocket.OPEN) return;
-            ws.send(
-              JSON.stringify({
-                type: "client.media.audio_chunk",
-                origin: "client",
-                timestamp: Date.now() / 1000,
-                audio_base64: uint8ToBase64(pcm16Bytes),
-                format: "audio/wav",
-                sample_rate: 16000,
-              })
-            );
+          onSpeechEnd: async (wavBlob) => {
+            if (cancelled) return;
+            mic.setPaused(true);
+            setCallState("thinking");
+
+            try {
+              const form = new FormData();
+              form.append("audio", wavBlob, "speech.wav");
+              form.append("thread_id", activeThreadId);
+              form.append("input_sample_rate", "16000");
+
+              const res = await fetch("/api/professor/turn", {
+                method: "POST",
+                body: form,
+              });
+
+              const data = (await res.json()) as {
+                user_transcript?: string;
+                reply_text?: string;
+                audio_base64?: string;
+                sample_rate?: number;
+                customer?: CustomerMemory;
+                whatsapp_events?: Array<{ summary?: string }>;
+                error?: string;
+              };
+
+              if (!res.ok) {
+                throw new Error(data.error || "Professor turn failed");
+              }
+
+              if (data.customer) {
+                setCustomer(data.customer);
+              }
+              if (data.whatsapp_events && data.whatsapp_events.length > 0) {
+                setWhatsappBanner("SSEI link queued via WhatsApp tool");
+              }
+              if (data.reply_text) {
+                setLastCaption(data.reply_text);
+              }
+
+              if (data.audio_base64 && simliRef.current) {
+                setCallState("speaking");
+                resampler.reset();
+                const rawBytes = base64ToUint8(data.audio_base64);
+                const pcm16k = resampler.process(
+                  rawBytes,
+                  data.sample_rate || 16000
+                );
+                pacer.enqueue(pcm16k);
+                pacer.flushTail();
+              } else {
+                mic.setPaused(false);
+                setCallState("listening");
+              }
+            } catch (err) {
+              const msg =
+                err instanceof Error ? err.message : "Conversation turn failed";
+              setErrorMsg(msg);
+              mic.setPaused(false);
+              setCallState("error");
+            }
           },
         });
 
         if (!cancelled) {
           setCallState("listening");
-          setLastCaption("Ready — ask me anything about SSEI courses or admissions.");
+          setLastCaption((prev) =>
+            prev.startsWith("Connecting")
+              ? "Hello! I'm Prof. SSEI. Ask me about CFA, FRM, CA, or request our website link on WhatsApp."
+              : prev
+          );
         }
       } catch (err) {
         if (!cancelled) {
@@ -298,21 +280,6 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
       pacerRef.current = null;
       micRef.current?.stop();
       micRef.current = null;
-      if (sarvamWsRef.current) {
-        try {
-          if (sarvamWsRef.current.readyState === WebSocket.OPEN) {
-            sarvamWsRef.current.send(
-              JSON.stringify({
-                type: "client.action.interaction_end",
-                origin: "client",
-                timestamp: Date.now() / 1000,
-              })
-            );
-          }
-          sarvamWsRef.current.close();
-        } catch {}
-        sarvamWsRef.current = null;
-      }
       simliRef.current?.stop().catch(() => {});
       simliRef.current = null;
     };
@@ -329,22 +296,31 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
     }
   };
 
+  const handleNewThread = () => {
+    if (typeof window !== "undefined") {
+      const nextId =
+        typeof crypto !== "undefined" && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `thread_${Date.now()}`;
+      window.localStorage.setItem(THREAD_STORAGE_KEY, nextId);
+      setThreadId(nextId);
+      setCustomer({});
+      setWhatsappBanner(null);
+      setSessionNonce((n) => n + 1);
+    }
+  };
+
   const handleEndCall = () => {
     pacerRef.current?.stop();
     micRef.current?.stop();
-    if (sarvamWsRef.current) {
-      try {
-        sarvamWsRef.current.close();
-      } catch {}
-      sarvamWsRef.current = null;
-    }
     simliRef.current?.stop().catch(() => {});
     onClose();
   };
 
   const stateLabel: Record<CallState, string> = {
-    connecting: "Connecting to SSEI AI Counselor...",
-    listening: isMuted ? "Microphone Muted" : "Listening — Go ahead and speak",
+    connecting: "Connecting to Prof. SSEI...",
+    listening: isMuted ? "Microphone Muted" : "Listening — Ask Prof. SSEI",
+    thinking: "Thinking (RAG + LangGraph)...",
     speaking: "Speaking...",
     error: "Connection Issue",
   };
@@ -357,14 +333,34 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
           <div className="flex items-center gap-2.5">
             <span className="h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse" />
             <div>
-              <h2 className="text-sm font-semibold tracking-wide">SSEI AI Counselor</h2>
-              <p className="text-xs text-slate-400">Powered by Simli & Sarvam Agent</p>
+              <h2 className="text-sm font-semibold tracking-wide">Prof. SSEI AI</h2>
+              <p className="text-[11px] text-slate-400">
+                LangGraph RAG • Thread {threadId.slice(0, 8)}
+              </p>
             </div>
           </div>
           <span className="text-xs font-medium px-2.5 py-1 rounded-full bg-slate-800 text-slate-300">
             {stateLabel[callState]}
           </span>
         </div>
+
+        {/* Status Chips for Customer Memory & WhatsApp */}
+        {(customer.name || customer.mobile || whatsappBanner) && (
+          <div className="px-5 py-2 bg-slate-950/60 border-b border-slate-800 flex flex-wrap gap-2 text-[11px]">
+            {(customer.name || customer.mobile) && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-800 text-slate-200">
+                <UserCheck className="w-3 h-3 text-emerald-400" />
+                {[customer.name, customer.mobile].filter(Boolean).join(" • ")}
+              </span>
+            )}
+            {whatsappBanner && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <Send className="w-3 h-3" />
+                {whatsappBanner}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Avatar Video Stage */}
         <div className="relative aspect-square max-h-[380px] w-full bg-slate-950 flex items-center justify-center overflow-hidden">
@@ -408,10 +404,10 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
         </div>
 
         {/* Controls */}
-        <div className="flex items-center justify-center gap-5 px-5 py-4 bg-slate-950 border-t border-slate-800">
+        <div className="flex items-center justify-center gap-4 px-5 py-4 bg-slate-950 border-t border-slate-800">
           <button
             onClick={toggleMute}
-            className={`relative flex items-center justify-center w-12 h-12 rounded-full transition ${
+            className={`relative flex items-center justify-center w-12 h-12 rounded-full transition cursor-pointer ${
               isMuted
                 ? "bg-rose-500/20 text-rose-400 border border-rose-500/40"
                 : "bg-slate-800 hover:bg-slate-700 text-white"
@@ -419,7 +415,7 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
             title={isMuted ? "Unmute" : "Mute"}
           >
             {isMuted ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
-            {!isMuted && (
+            {!isMuted && callState === "listening" && (
               <span
                 ref={micRingRef}
                 className="absolute inset-0 rounded-full border-2 border-emerald-400/60 pointer-events-none transition-transform duration-75"
@@ -428,8 +424,17 @@ export default function VoiceAvatarModal({ isOpen, onClose }: VoiceAvatarModalPr
           </button>
 
           <button
+            onClick={handleNewThread}
+            className="flex items-center gap-1.5 px-4 h-12 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium transition cursor-pointer"
+            title="Start a fresh conversation thread"
+          >
+            <MessageSquarePlus className="w-4 h-4 text-amber-400" />
+            New Thread
+          </button>
+
+          <button
             onClick={handleEndCall}
-            className="flex items-center gap-2 px-5 h-12 rounded-full bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition shadow-lg shadow-rose-600/20"
+            className="flex items-center gap-2 px-5 h-12 rounded-full bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition shadow-lg shadow-rose-600/20 cursor-pointer"
           >
             <PhoneOff className="w-4 h-4" />
             End Call
